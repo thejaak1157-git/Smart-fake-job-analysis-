@@ -2,6 +2,7 @@ import { CheckCircle2, Lock, Scale, ShieldCheck } from 'lucide-react';
 import { PublicShell } from '../components/PublicShell.tsx';
 import { RouteLink } from '../components/Router.tsx';
 import { useAuth } from '../components/AuthContext.tsx';
+import { DownloadDocButton } from '../components/DownloadDocButton.tsx';
 
 export function AboutPage() {
   const { profile } = useAuth();
@@ -22,13 +23,14 @@ export function AboutPage() {
               realism checks, keyword matching, and URL inspection—without black-box machine
               learning or external AI APIs.
             </p>
-            <div className="mt-7">
+            <div className="mt-7 flex flex-wrap items-center gap-3">
               <RouteLink
                 to={profile ? '/submit' : '/register'}
-                className="inline-flex items-center px-5 py-2.5 text-sm font-semibold text-white bg-[#8B5CF6] hover:bg-[#7C3AED] rounded-xl transition-colors"
+                className="inline-flex items-center px-5 py-3 text-sm font-semibold text-white bg-[#8B5CF6] hover:bg-[#7C3AED] rounded-xl transition-colors whitespace-nowrap"
               >
                 {profile ? 'Analyze a Job Posting' : 'Create Free Account'}
               </RouteLink>
+              <DownloadDocButton label="Download PDF Docs" />
             </div>
           </div>
 

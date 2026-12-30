@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { and, count, desc, eq, ne, sql } from 'drizzle-orm';
@@ -1158,6 +1159,82 @@ app.put('/api/admin/rules/:id', requireAuth, requireAdmin, async (req: AuthReque
     console.error('Failed to update detection rule:', error);
     res.status(500).json({ error: 'Unable to update detection rule.' });
   }
+});
+
+// ---------- PROJECT DOCUMENTATION PDF DOWNLOAD ----------
+
+const DOCS_DIR = path.resolve(__dirname, 'docs');
+const ALLOWED_DOCS = {
+  full: 'JobShield_Project_Documentation.pdf',
+  notes: 'JobShield_SQL_DFD_Notes.pdf',
+} as const;
+
+type DocKey = keyof typeof ALLOWED_DOCS;
+
+function resolveAllowedDoc(key: DocKey): { filename: string; docPath: string; ready: boolean; sizeBytes: number } {
+  const filename = ALLOWED_DOCS[key];
+  const docPath = path.resolve(DOCS_DIR, filename);
+  try {
+    if (!docPath.startsWith(DOCS_DIR + path.sep)) {
+      return { filename, docPath, ready: false, sizeBytes: 0 };
+    }
+    const stat = fs.statSync(docPath);
+    if (!stat.isFile() || stat.size < 1024) {
+      return { filename, docPath, ready: false, sizeBytes: 0 };
+    }
+    const fd = fs.openSync(docPath, 'r');
+    const header = Buffer.alloc(5);
+    fs.readSync(fd, header, 0, 5, 0);
+    fs.closeSync(fd);
+    if (header.toString('ascii') !== '%PDF-') {
+      return { filename, docPath, ready: false, sizeBytes: 0 };
+    }
+    return { filename, docPath, ready: true, sizeBytes: stat.size };
+  } catch {
+    return { filename, docPath, ready: false, sizeBytes: 0 };
+  }
+}
+
+function sendAllowedDoc(key: DocKey, res: Response, notFoundMsg: string) {
+  const { filename, docPath, ready } = resolveAllowedDoc(key);
+  if (!ready) {
+    res.status(404).json({ error: notFoundMsg });
+    return;
+  }
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  res.sendFile(docPath, (err) => {
+    if (err && !res.headersSent) {
+      console.error(`Failed to stream PDF (${filename}):`, err);
+      res.status(500).json({ error: 'Unable to download PDF documentation.' });
+    }
+  });
+}
+
+app.get('/api/docs/status', (_req: Request, res: Response) => {
+  const { filename, ready, sizeBytes } = resolveAllowedDoc('full');
+  res.json({
+    available: ready,
+    filename,
+    sizeBytes,
+  });
+});
+
+app.get('/api/docs/download', (_req: Request, res: Response) => {
+  sendAllowedDoc('full', res, 'Project documentation PDF is not available yet.');
+});
+
+app.get('/api/docs/notes/status', (_req: Request, res: Response) => {
+  const { filename, ready, sizeBytes } = resolveAllowedDoc('notes');
+  res.json({
+    available: ready,
+    filename,
+    sizeBytes,
+  });
+});
+
+app.get('/api/docs/notes/download', (_req: Request, res: Response) => {
+  sendAllowedDoc('notes', res, 'SQL & DFD short notes PDF is not available yet.');
 });
 
 // Unknown /api route fallback

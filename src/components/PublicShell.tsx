@@ -1,6 +1,7 @@
 import { ShieldCheck } from 'lucide-react';
 import { RouteLink } from './Router.tsx';
 import { useAuth } from './AuthContext.tsx';
+import { DownloadDocButton } from './DownloadDocButton.tsx';
 
 export function PublicShell({ children }: { children: React.ReactNode }) {
   const { profile } = useAuth();
@@ -88,6 +89,7 @@ export function PublicShell({ children }: { children: React.ReactNode }) {
             <RouteLink to="/login" className="hover:text-white transition-colors whitespace-nowrap">
               Login
             </RouteLink>
+            <DownloadDocButton variant="link" label="Download PDF" />
           </div>
         </div>
       </footer>
