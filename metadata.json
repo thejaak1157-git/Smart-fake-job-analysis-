@@ -1,0 +1,6 @@
+{
+  "name": "Smart Fake Job Detection System",
+  "description": "Identify potentially fraudulent job advertisements using deterministic, rule-based verification, weighted risk scoring, and safety warnings—with zero machine learning or AI APIs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
