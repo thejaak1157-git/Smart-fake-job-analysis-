@@ -5,17 +5,11 @@ import { RouteLink, useRouter } from '../components/Router.tsx';
 import { useAuth } from '../components/AuthContext.tsx';
 
 export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
-  const { signIn, signInRedirect, error, errorCode, clearError, profile } = useAuth();
+  const { signIn, error, clearError, profile } = useAuth();
   const { navigate } = useRouter();
   const [submitting, setSubmitting] = useState(false);
-  const [redirecting, setRedirecting] = useState(false);
 
   const isRegister = mode === 'register';
-  const popupIssue =
-    errorCode === 'auth/popup-blocked' ||
-    errorCode === 'auth/popup-closed-by-user' ||
-    errorCode === 'auth/operation-not-supported-in-this-environment' ||
-    errorCode === 'auth/web-storage-unsupported';
 
   const handleGoogleAuth = async () => {
     setSubmitting(true);
@@ -25,13 +19,6 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
     if (user) {
       navigate(user.isAdmin && !isRegister ? '/admin' : '/dashboard');
     }
-  };
-
-  const handleRedirectAuth = async () => {
-    setRedirecting(true);
-    clearError();
-    await signInRedirect();
-    setRedirecting(false);
   };
 
   if (profile) {
@@ -90,42 +77,26 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
             </div>
           )}
 
-          <div className="space-y-3">
-            <button
-              type="button"
-              onClick={handleGoogleAuth}
-              disabled={submitting || redirecting}
-              className="w-full inline-flex items-center justify-center gap-3 py-3 px-5 rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] text-white text-sm font-semibold transition-colors disabled:opacity-60"
-            >
-              <span>
-                {submitting
-                  ? 'Connecting securely…'
-                  : isRegister
-                    ? 'Register with Google'
-                    : 'Sign In with Google'}
-              </span>
-              <ArrowRight className="w-4 h-4" aria-hidden="true" />
-            </button>
-
-            <button
-              type="button"
-              onClick={handleRedirectAuth}
-              disabled={submitting || redirecting}
-              className={`w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-xs font-medium transition-colors disabled:opacity-60 ${
-                popupIssue
-                  ? 'bg-[#06B6D4]/15 border border-[#06B6D4]/50 text-[#67E8F9] hover:bg-[#06B6D4]/25'
-                  : 'glass-interactive text-slate-300 hover:text-white'
-              }`}
-            >
-              {redirecting ? 'Redirecting to Google…' : 'Having trouble on mobile? Sign in with redirect'}
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={handleGoogleAuth}
+            disabled={submitting}
+            className="w-full inline-flex items-center justify-center gap-3 py-3 px-5 rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] text-white text-sm font-semibold transition-colors disabled:opacity-60"
+          >
+            <span>
+              {submitting
+                ? 'Connecting securely…'
+                : isRegister
+                  ? 'Register with Google'
+                  : 'Sign In with Google'}
+            </span>
+            <ArrowRight className="w-4 h-4" aria-hidden="true" />
+          </button>
 
           <div className="pt-4 border-t border-white/8 space-y-3 text-xs text-slate-400 leading-relaxed">
             <p>
               If opening from another phone or app browser (such as WhatsApp or Instagram), open the
-              page in Chrome or Safari and use <span className="text-slate-200">Sign in with redirect</span>{' '}
-              if popups are blocked.
+              page in Chrome or Safari and allow popups if sign-in is blocked.
             </p>
             <p>
               Authentication is verified cryptographically via Firebase Google Sign-In so no raw

@@ -33,12 +33,12 @@ function formatFirebaseAuthError(err: unknown): { code: string; message: string 
     case 'auth/popup-closed-by-user':
       return {
         code,
-        message: 'Sign-in popup was closed before completing. Please try again or use Redirect Sign-In below.',
+        message: 'Sign-in popup was closed before completing. Please try again.',
       };
     case 'auth/popup-blocked':
       return {
         code,
-        message: 'Your browser blocked the sign-in popup. Allow popups or tap "Sign in with redirect" below.',
+        message: 'Your browser blocked the sign-in popup. Please allow popups for this site and try again.',
       };
     case 'auth/cancelled-popup-request':
       return {
@@ -54,7 +54,7 @@ function formatFirebaseAuthError(err: unknown): { code: string; message: string 
     case 'auth/web-storage-unsupported':
       return {
         code,
-        message: 'This browser or in-app webview blocks popup sign-in storage. Open this link in Chrome or Safari and use Redirect Sign-In.',
+        message: 'This browser or in-app webview blocks popup sign-in storage. Open this link in Chrome or Safari and try again.',
       };
     case 'auth/network-request-failed':
       return {
@@ -80,8 +80,8 @@ function formatFirebaseAuthError(err: unknown): { code: string; message: string 
       return {
         code,
         message: code
-          ? `Sign-in could not be completed (${code}). Try again or use Redirect Sign-In below.`
-          : 'Sign-in could not be completed. Please try again or use Redirect Sign-In below.',
+          ? `Sign-in could not be completed (${code}). Please try again.`
+          : 'Sign-in could not be completed. Please try again.',
       };
   }
 }
@@ -92,6 +92,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
+  const inFlightProfiles = React.useRef<Map<string, Promise<UserProfile | null>>>(new Map());
 
   const setAuthError = useCallback((message: string | null, code: string | null = null) => {
     setError(message);
@@ -99,34 +100,46 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const loadProfile = useCallback(
-    async (user: FirebaseUser | null): Promise<UserProfile | null> => {
+    (user: FirebaseUser | null): Promise<UserProfile | null> => {
       if (!user) {
         setProfile(null);
-        return null;
+        return Promise.resolve(null);
       }
-      try {
-        const token = await user.getIdToken();
-        const res = await fetch('/api/me', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        const contentType = res.headers.get('content-type') || '';
-        const data = contentType.includes('application/json') ? await res.json() : null;
-        if (!res.ok) {
-          setAuthError(
-            data?.error || `Unable to verify account (HTTP ${res.status}).`,
-            `http/${res.status}`,
-          );
+      const existing = inFlightProfiles.current.get(user.uid);
+      if (existing) {
+        return existing;
+      }
+
+      const task = (async (): Promise<UserProfile | null> => {
+        try {
+          const token = await user.getIdToken();
+          const res = await fetch('/api/me', {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          const contentType = res.headers.get('content-type') || '';
+          const data = contentType.includes('application/json') ? await res.json() : null;
+          if (!res.ok) {
+            setAuthError(
+              data?.error || `Unable to verify account (HTTP ${res.status}).`,
+              `http/${res.status}`,
+            );
+            setProfile(null);
+            return null;
+          }
+          setProfile(data?.user ?? null);
+          setAuthError(null, null);
+          return data?.user ?? null;
+        } catch {
+          setAuthError('Could not connect to the verification server. Please try again.', 'network');
           setProfile(null);
           return null;
+        } finally {
+          inFlightProfiles.current.delete(user.uid);
         }
-        setProfile(data?.user ?? null);
-        setAuthError(null, null);
-        return data?.user ?? null;
-      } catch {
-        setAuthError('Could not connect to the verification server. Please try again.', 'network');
-        setProfile(null);
-        return null;
-      }
+      })();
+
+      inFlightProfiles.current.set(user.uid, task);
+      return task;
     },
     [setAuthError],
   );
@@ -142,6 +155,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       })
       .catch((err: unknown) => {
         if (!active) return;
+        console.error('Redirect sign-in error:', err);
         const formatted = formatFirebaseAuthError(err);
         setAuthError(formatted.message, formatted.code);
       });
@@ -166,6 +180,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setFirebaseUser(cred.user);
       return await loadProfile(cred.user);
     } catch (err: unknown) {
+      console.error('Sign-in error:', err);
       const formatted = formatFirebaseAuthError(err);
       setAuthError(formatted.message, formatted.code);
       return null;

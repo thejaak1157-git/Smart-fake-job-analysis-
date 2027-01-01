@@ -71,23 +71,49 @@ export async function syncAuthenticatedUser(decoded: DecodedIdToken) {
     }
 
     if (!record) {
-      const inserted = await db
-        .insert(users)
-        .values({
-          uid: decoded.uid,
-          email: email || `${decoded.uid}@user.local`,
-          fullName: defaultName,
-          role: shouldBootstrapAdmin ? 'admin' : 'user',
-        })
-        .onConflictDoUpdate({
-          target: users.uid,
-          set: {
+      try {
+        const inserted = await db
+          .insert(users)
+          .values({
+            uid: decoded.uid,
             email: email || `${decoded.uid}@user.local`,
-            updatedAt: new Date(),
-          },
-        })
-        .returning();
-      record = inserted[0];
+            fullName: defaultName,
+            role: shouldBootstrapAdmin ? 'admin' : 'user',
+          })
+          .onConflictDoUpdate({
+            target: users.uid,
+            set: {
+              email: email || `${decoded.uid}@user.local`,
+              updatedAt: new Date(),
+            },
+          })
+          .returning();
+        record = inserted[0];
+      } catch (insertErr: unknown) {
+        const pgCode =
+          (insertErr as { code?: string; cause?: { code?: string } })?.code ||
+          (insertErr as { cause?: { code?: string } })?.cause?.code;
+        if (pgCode !== '23505') {
+          throw insertErr;
+        }
+        const retryRows = await db
+          .select()
+          .from(users)
+          .where(eq(users.uid, decoded.uid))
+          .limit(1);
+        record = retryRows[0];
+        if (!record && email && decoded.email_verified === true) {
+          const emailRows = await db
+            .select()
+            .from(users)
+            .where(eq(users.email, email))
+            .limit(1);
+          record = emailRows[0];
+        }
+        if (!record) {
+          throw insertErr;
+        }
+      }
     }
 
     if (shouldBootstrapAdmin && record) {
