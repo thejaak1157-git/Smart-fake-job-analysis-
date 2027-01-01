@@ -24,6 +24,14 @@ export interface AuthRequest extends Request {
 // Primary workspace owner email gets initial admin role on first sign-in
 const INITIAL_ADMIN_EMAIL = (process.env['ADMIN_EMAIL'] || 'thejaak1157@gmail.com').toLowerCase();
 
+class AuthSyncError extends Error {
+  statusCode: number;
+  constructor(message: string, statusCode: number, cause?: unknown) {
+    super(message, { cause });
+    this.statusCode = statusCode;
+  }
+}
+
 export async function syncAuthenticatedUser(decoded: DecodedIdToken) {
   const email = (decoded.email ?? '').trim().toLowerCase();
   const defaultName =
@@ -31,9 +39,37 @@ export async function syncAuthenticatedUser(decoded: DecodedIdToken) {
   const shouldBootstrapAdmin = email !== '' && email === INITIAL_ADMIN_EMAIL;
 
   try {
-    const existing = await db.select().from(users).where(eq(users.uid, decoded.uid)).limit(1);
+    const existingByUid = await db.select().from(users).where(eq(users.uid, decoded.uid)).limit(1);
 
-    let record = existing[0];
+    let record = existingByUid[0];
+
+    // If a verified Google account matches an existing email under an older UID, safely re-link it.
+    if (!record && email) {
+      const existingByEmail = await db.select().from(users).where(eq(users.email, email)).limit(1);
+      if (existingByEmail[0]) {
+        if (decoded.email_verified !== true) {
+          throw new AuthSyncError(
+            'An account with this email already exists. Please verify your email with Google before signing in.',
+            409,
+          );
+        }
+        const relinked = await db
+          .update(users)
+          .set({
+            uid: decoded.uid,
+            updatedAt: new Date(),
+          })
+          .where(eq(users.id, existingByEmail[0].id))
+          .returning();
+        record = relinked[0];
+
+        await db
+          .update(admins)
+          .set({ uid: decoded.uid })
+          .where(eq(admins.userId, record.id));
+      }
+    }
+
     if (!record) {
       const inserted = await db
         .insert(users)
@@ -96,8 +132,11 @@ export async function syncAuthenticatedUser(decoded: DecodedIdToken) {
       isAdmin,
     };
   } catch (error) {
+    if (error instanceof AuthSyncError) {
+      throw error;
+    }
     console.error('Database user synchronization failed:', error);
-    throw new Error('Unable to load user account right now.', { cause: error });
+    throw new AuthSyncError('Unable to load user account right now. Please try again shortly.', 500, error);
   }
 }
 
@@ -118,8 +157,16 @@ export const requireAuth = async (
     return;
   }
 
+  let decoded: DecodedIdToken;
   try {
-    const decoded = await adminAuth.verifyIdToken(token);
+    decoded = await adminAuth.verifyIdToken(token);
+  } catch (error) {
+    console.error('Error verifying Firebase ID token:', error);
+    res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+    return;
+  }
+
+  try {
     req.user = decoded;
     const dbUser = await syncAuthenticatedUser(decoded);
     if (!dbUser.isActive) {
@@ -129,8 +176,12 @@ export const requireAuth = async (
     req.dbUser = dbUser;
     next();
   } catch (error) {
-    console.error('Error verifying Firebase ID token:', error);
-    res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+    const statusCode = error instanceof AuthSyncError ? error.statusCode : 500;
+    const message =
+      error instanceof AuthSyncError
+        ? error.message
+        : 'Unable to load user account right now. Please try again shortly.';
+    res.status(statusCode).json({ error: message });
   }
 };
 
