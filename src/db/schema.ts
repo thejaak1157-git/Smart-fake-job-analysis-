@@ -42,6 +42,7 @@ export const users = pgTable('users', {
   id: serial('id').primaryKey(),
   uid: text('uid').notNull().unique(),
   email: text('email').notNull().unique(),
+  passwordHash: text('password_hash').notNull().default(''),
   fullName: text('full_name').notNull().default('Job Seeker'),
   headline: text('headline').notNull().default(''),
   location: text('location').notNull().default(''),

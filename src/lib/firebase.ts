@@ -1,33 +1,23 @@
-import { initializeApp, getApps, getApp } from 'firebase/app';
-import {
-  getAuth,
-  getRedirectResult,
-  GoogleAuthProvider,
-  signInWithPopup,
-  signInWithRedirect,
-  signOut,
-} from 'firebase/auth';
-import firebaseConfig from '../../firebase-applet-config.json';
+let sessionToken: string | null = null;
 
-const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
-export const auth = getAuth(app);
-export const googleAuthProvider = new GoogleAuthProvider();
-googleAuthProvider.setCustomParameters({ prompt: 'select_account' });
+export function setSessionToken(token: string | null): void {
+  sessionToken = token;
+}
 
-export const signInWithGoogle = () => signInWithPopup(auth, googleAuthProvider);
-export const signInWithGoogleRedirect = () => signInWithRedirect(auth, googleAuthProvider);
-export const getGoogleRedirectResult = () => getRedirectResult(auth);
-export const logOut = () => signOut(auth);
+export function getSessionToken(): string | null {
+  return sessionToken;
+}
+
+export function clearSessionToken(): void {
+  sessionToken = null;
+}
 
 export async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
-  await auth.authStateReady();
-  const user = auth.currentUser;
-  if (!user) {
+  if (!sessionToken) {
     throw new Error('Please sign in to continue.');
   }
-  const token = await user.getIdToken();
   const headers = new Headers(init.headers);
-  headers.set('Authorization', `Bearer ${token}`);
+  headers.set('Authorization', `Bearer ${sessionToken}`);
   if (typeof init.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }

@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,7 +17,19 @@ import {
   savedJobs,
   users,
 } from './src/db/schema.ts';
-import { requireAdmin, requireAuth, type AuthRequest } from './src/middleware/auth.ts';
+import {
+  buildUserProfileDTO,
+  INITIAL_ADMIN_EMAIL,
+  requireAdmin,
+  requireAuth,
+  type AuthRequest,
+} from './src/middleware/auth.ts';
+import {
+  createSessionToken,
+  hashPassword,
+  isValidEmailFormat,
+  verifyPassword,
+} from './src/lib/auth-session.ts';
 import { DEFAULT_DETECTION_RULES } from './src/lib/default-rules.ts';
 import {
   cleanText,
@@ -133,6 +146,339 @@ app.get('/api/public/summary', async (_req: Request, res: Response) => {
 });
 
 // ---------- AUTH & PROFILE ROUTES ----------
+
+const AUTH_RATE_WINDOW_MS = 10 * 60 * 1000;
+const AUTH_MAX_ATTEMPTS = 12;
+const authAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function checkAuthRateLimit(key: string): boolean {
+  const now = Date.now();
+  if (authAttempts.size > 5000) {
+    for (const [k, v] of authAttempts) {
+      if (v.resetAt <= now) authAttempts.delete(k);
+    }
+  }
+  const existing = authAttempts.get(key);
+  if (!existing || existing.resetAt <= now) {
+    authAttempts.set(key, { count: 1, resetAt: now + AUTH_RATE_WINDOW_MS });
+    return true;
+  }
+  if (existing.count >= AUTH_MAX_ATTEMPTS) {
+    return false;
+  }
+  existing.count += 1;
+  return true;
+}
+
+function getClientKey(req: Request, scope: string, email = ''): string {
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  return `${scope}:${ip}:${email}`;
+}
+
+app.get('/api/auth/setup-status', async (_req: Request, res: Response) => {
+  try {
+    const adminRows = await db
+      .select({ id: users.id, passwordHash: users.passwordHash })
+      .from(users)
+      .where(eq(users.email, INITIAL_ADMIN_EMAIL))
+      .limit(1);
+    const adminNeedsPassword = Boolean(adminRows[0] && !adminRows[0].passwordHash);
+    res.json({ adminNeedsPassword });
+  } catch (error) {
+    console.error('Failed to check setup status:', error);
+    res.status(500).json({ error: 'Unable to check account setup status.' });
+  }
+});
+
+app.post('/api/auth/setup-admin', async (req: Request, res: Response) => {
+  try {
+    const rateKey = getClientKey(req, 'setup-admin');
+    if (!checkAuthRateLimit(rateKey)) {
+      res.status(429).json({ error: 'Too many attempts. Please wait a few minutes and try again.' });
+      return;
+    }
+
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const confirmPassword =
+      typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword : '';
+
+    if (password.length < 8 || password.length > 128) {
+      res.status(400).json({ error: 'Password must be between 8 and 128 characters.' });
+      return;
+    }
+    if (password !== confirmPassword) {
+      res.status(400).json({ error: 'Passwords do not match.' });
+      return;
+    }
+
+    const passwordHash = await hashPassword(password);
+
+    // Atomic one-time claim: only succeeds if the initial admin account has no password yet
+    const updated = await db
+      .update(users)
+      .set({ passwordHash, updatedAt: new Date() })
+      .where(and(eq(users.email, INITIAL_ADMIN_EMAIL), eq(users.passwordHash, '')))
+      .returning();
+
+    const record = updated[0];
+    if (!record) {
+      res.status(409).json({ error: 'Initial admin password has already been set. Please sign in.' });
+      return;
+    }
+
+    await db
+      .insert(admins)
+      .values({
+        userId: record.id,
+        uid: record.uid,
+        email: record.email,
+        adminLevel: 'super_admin',
+        permissions: 'all',
+      })
+      .onConflictDoNothing();
+
+    await logActivity({
+      userId: record.id,
+      actorEmail: record.email,
+      action: 'Completed first-time admin password setup',
+      entityType: 'user',
+      entityId: record.id,
+      details: 'Website password credentials enabled',
+    });
+
+    const token = createSessionToken({
+      uid: record.uid,
+      userId: record.id,
+      email: record.email,
+      passwordHash: record.passwordHash,
+    });
+    const profile = await buildUserProfileDTO(record);
+    res.json({ token, user: profile });
+  } catch (error) {
+    console.error('Failed to complete initial admin setup:', error);
+    res.status(500).json({ error: 'Unable to set up admin password right now.' });
+  }
+});
+
+app.post('/api/auth/register', async (req: Request, res: Response) => {
+  try {
+    const fullName = cleanText(req.body?.fullName);
+    const email = cleanText(req.body?.email).toLowerCase();
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const confirmPassword =
+      typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword : '';
+
+    if (!checkAuthRateLimit(getClientKey(req, 'register'))) {
+      res.status(429).json({ error: 'Too many registration attempts. Please try again later.' });
+      return;
+    }
+    if (!fullName || fullName.length < 2 || fullName.length > 120) {
+      res.status(400).json({ error: 'Full name must be between 2 and 120 characters.' });
+      return;
+    }
+    if (!isValidEmailFormat(email)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (password.length < 8 || password.length > 128) {
+      res.status(400).json({ error: 'Password must be between 8 and 128 characters.' });
+      return;
+    }
+    if (password !== confirmPassword) {
+      res.status(400).json({ error: 'Passwords do not match.' });
+      return;
+    }
+
+    const existing = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(eq(users.email, email))
+      .limit(1);
+    if (existing[0]) {
+      res.status(409).json({ error: 'An account with this email already exists. Please sign in instead.' });
+      return;
+    }
+
+    const passwordHash = await hashPassword(password);
+    const uid = `local_${crypto.randomUUID()}`;
+
+    const inserted = await db
+      .insert(users)
+      .values({
+        uid,
+        email,
+        passwordHash,
+        fullName,
+        role: 'user',
+        isActive: true,
+      })
+      .returning();
+
+    const record = inserted[0];
+    await logActivity({
+      userId: record.id,
+      actorEmail: record.email,
+      action: 'Registered new user account',
+      entityType: 'user',
+      entityId: record.id,
+      details: fullName,
+    });
+
+    const token = createSessionToken({
+      uid: record.uid,
+      userId: record.id,
+      email: record.email,
+      passwordHash: record.passwordHash,
+    });
+    const profile = await buildUserProfileDTO(record);
+    res.status(201).json({ token, user: profile });
+  } catch (error: unknown) {
+    const pgCode =
+      (error as { code?: string; cause?: { code?: string } })?.code ||
+      (error as { cause?: { code?: string } })?.cause?.code;
+    if (pgCode === '23505') {
+      res.status(409).json({ error: 'An account with this email already exists. Please sign in instead.' });
+      return;
+    }
+    console.error('User registration failed:', error);
+    res.status(500).json({ error: 'Unable to create account right now. Please try again.' });
+  }
+});
+
+app.post('/api/auth/login', async (req: Request, res: Response) => {
+  try {
+    const email = cleanText(req.body?.email).toLowerCase();
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!checkAuthRateLimit(getClientKey(req, 'login', email))) {
+      res.status(429).json({ error: 'Too many sign-in attempts. Please wait a few minutes and try again.' });
+      return;
+    }
+    if (!isValidEmailFormat(email) || !password) {
+      res.status(400).json({ error: 'Please enter a valid email address and password.' });
+      return;
+    }
+
+    const rows = await db
+      .select()
+      .from(users)
+      .where(eq(users.email, email))
+      .limit(1);
+
+    const record = rows[0];
+    if (!record) {
+      res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+
+    if (!record.passwordHash) {
+      res.status(401).json({
+        error:
+          email === INITIAL_ADMIN_EMAIL
+            ? 'No password has been set for this admin account yet. Use "First-Time Admin Setup" below.'
+            : 'Invalid email or password.',
+      });
+      return;
+    }
+
+    const valid = await verifyPassword(password, record.passwordHash);
+    if (!valid) {
+      res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+
+    if (!record.isActive) {
+      res.status(403).json({ error: 'This account has been deactivated by an administrator.' });
+      return;
+    }
+
+    authAttempts.delete(getClientKey(req, 'login', email));
+
+    const token = createSessionToken({
+      uid: record.uid,
+      userId: record.id,
+      email: record.email,
+      passwordHash: record.passwordHash,
+    });
+    const profile = await buildUserProfileDTO(record);
+    res.json({ token, user: profile });
+  } catch (error) {
+    console.error('User login failed:', error);
+    res.status(500).json({ error: 'Unable to sign in right now. Please try again.' });
+  }
+});
+
+app.post('/api/auth/logout', (_req: Request, res: Response) => {
+  res.json({ ok: true });
+});
+
+app.put('/api/auth/password', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const currentPassword =
+      typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+    const confirmPassword =
+      typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword : '';
+
+    if (!currentPassword || !newPassword) {
+      res.status(400).json({ error: 'Please fill in your current and new passwords.' });
+      return;
+    }
+    if (newPassword.length < 8 || newPassword.length > 128) {
+      res.status(400).json({ error: 'New password must be between 8 and 128 characters.' });
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      res.status(400).json({ error: 'New passwords do not match.' });
+      return;
+    }
+
+    const rows = await db
+      .select()
+      .from(users)
+      .where(eq(users.id, req.dbUser!.id))
+      .limit(1);
+    const record = rows[0];
+    if (!record) {
+      res.status(404).json({ error: 'User account not found.' });
+      return;
+    }
+
+    const valid = await verifyPassword(currentPassword, record.passwordHash);
+    if (!valid) {
+      res.status(401).json({ error: 'Current password is incorrect.' });
+      return;
+    }
+
+    const nextHash = await hashPassword(newPassword);
+    const updated = await db
+      .update(users)
+      .set({ passwordHash: nextHash, updatedAt: new Date() })
+      .where(eq(users.id, record.id))
+      .returning();
+
+    const updatedRecord = updated[0];
+    await logActivity({
+      userId: updatedRecord.id,
+      actorEmail: updatedRecord.email,
+      action: 'Updated account password',
+      entityType: 'user',
+      entityId: updatedRecord.id,
+    });
+
+    const token = createSessionToken({
+      uid: updatedRecord.uid,
+      userId: updatedRecord.id,
+      email: updatedRecord.email,
+      passwordHash: updatedRecord.passwordHash,
+    });
+    const profile = await buildUserProfileDTO(updatedRecord);
+    res.json({ token, user: profile });
+  } catch (error) {
+    console.error('Password update failed:', error);
+    res.status(500).json({ error: 'Unable to update password right now.' });
+  }
+});
 
 app.get('/api/me', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
